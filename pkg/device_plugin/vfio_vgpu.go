@@ -88,7 +88,8 @@ var isPhysicalFunction = isPhysicalFunctionFunc
 // so the catalogs of every function of one physical card are merged first.
 // Catalogs are keyed by the Physical Function address (the VF's physfn link)
 // and never merged across cards: vGPU type ids are unique only within one
-// card. A type that no function of its card lists any more is not resolved.
+// card. When no function of the card lists the type any more, the card's NVML
+// supported-type list is consulted; if that fails too, the VF is skipped.
 //
 // Discovered VFs are added to the shared iommuMap and bdfToIommuMap, so
 // GenericDevicePlugin allocates and health-checks them like GPU passthrough.
@@ -187,11 +188,31 @@ func createVfioVGpuMap() {
 		log.Printf("Error discovering vendor-specific VFIO vGPU VFs: %v", walkErr)
 	}
 
+	// Cached per PF for the duration of the scan.
+	nvmlNamesByPF := make(map[string]map[string]string)
+	nvmlSupportedNames := func(pfAddress string) map[string]string {
+		if names, done := nvmlNamesByPF[pfAddress]; done {
+			return names
+		}
+		names, err := resolveVgpuTypeNamesViaNVML(pfAddress)
+		if err != nil {
+			log.Printf("Could not resolve supported vGPU types of PF %s via NVML: %v", pfAddress, err)
+			names = map[string]string{}
+		}
+		nvmlNamesByPF[pfAddress] = names
+		return names
+	}
+
 	for _, vf := range vfs {
 		vGpuName, ok := vgpuTypeNamesByPF[vf.pfAddress][vf.typeID]
 		if !ok {
-			log.Printf("Error: could not resolve the name of vGPU type %s configured on VF %s (parent PF %s), skipping device", vf.typeID, vf.device.addr, vf.pfAddress)
-			continue
+			if name, found := nvmlSupportedNames(vf.pfAddress)[vf.typeID]; found {
+				log.Printf("Resolved vGPU type %s on VF %s via NVML (the card's own sysfs catalog does not list it)", vf.typeID, vf.device.addr)
+				vGpuName = name
+			} else {
+				log.Printf("Error: could not resolve the name of vGPU type %s configured on VF %s (parent PF %s) from the card's own sysfs catalog or NVML, skipping device", vf.typeID, vf.device.addr, vf.pfAddress)
+				continue
+			}
 		}
 		vfioVGpuMap[vGpuName] = append(vfioVGpuMap[vGpuName], vf.device)
 		iommuMap[vf.iommuGroup] = append(iommuMap[vf.iommuGroup], vf.device)

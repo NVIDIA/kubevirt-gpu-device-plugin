@@ -29,6 +29,7 @@
 package device_plugin
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"time"
@@ -101,6 +102,10 @@ var _ = Describe("Vendor-specific VFIO vGPU", func() {
 		readNUMANode = readNUMANodeFunc
 		readVfioVgpuFile = readVfioVgpuFileFunc
 		isPhysicalFunction = isPhysicalFunctionFunc
+		// NVML is unavailable in unit tests; resolve nothing by default.
+		resolveVgpuTypeNamesViaNVML = func(pfAddress string) (map[string]string, error) {
+			return map[string]string{}, nil
+		}
 
 		linkDir, err = os.MkdirTemp("", "vfio-vgpu-link")
 		Expect(err).ToNot(HaveOccurred())
@@ -264,6 +269,127 @@ var _ = Describe("Vendor-specific VFIO vGPU", func() {
 			Expect(bdfToIommuMap).ToNot(HaveKey(vfioPfAddress))
 			Expect(bdfToIommuMap).ToNot(HaveKey(vfioVfAddress3))
 			Expect(bdfToIommuMap).ToNot(HaveKey(vfioVfAddress4))
+		})
+
+		It("Resolves a reduced-catalog type via the parent PF's NVML, never another card's catalog", func() {
+			// Target card is fully consumed: its creatable list is reduced to
+			// the header, so the card's own catalog cannot resolve the type.
+			createFakeDevice(vfioVfAddress1, fakeDeviceOptions{
+				vendor:         "0x10de",
+				driver:         "nvidia",
+				physfn:         vfioPfAddress,
+				iommuGroup:     "71",
+				numaNode:       "0",
+				currentType:    "1428",
+				creatableTypes: "ID    : vGPU Name\n",
+			})
+			// A free function on ANOTHER card maps the SAME numeric id to a
+			// DIFFERENT profile. Numeric ids are only card-local, so it must
+			// never be borrowed.
+			createFakeDevice(vfioVfAddress5, fakeDeviceOptions{
+				vendor:         "0x10de",
+				driver:         "nvidia",
+				physfn:         vfioPfAddress2,
+				iommuGroup:     "81",
+				numaNode:       "0",
+				currentType:    "0",
+				creatableTypes: "1428 : NVIDIA OTHER-NAME\n",
+			})
+			// NVML is the authoritative per-PF source and reports the correct
+			// profile for the target card's id 1428.
+			resolveVgpuTypeNamesViaNVML = func(pfAddress string) (map[string]string, error) {
+				if pfAddress == vfioPfAddress {
+					return map[string]string{"1428": vfioVgpuResourceName1}, nil
+				}
+				return map[string]string{}, nil
+			}
+
+			createVfioVGpuMap()
+
+			Expect(vfioVGpuMap).To(HaveLen(1))
+			Expect(vfioVGpuMap[vfioVgpuResourceName1]).To(HaveLen(1))
+			Expect(vfioVGpuMap[vfioVgpuResourceName1][0].addr).To(Equal(vfioVfAddress1))
+			// The other card's mapping for id 1428 was never borrowed.
+			Expect(vfioVGpuMap).ToNot(HaveKey("NVIDIA_OTHER-NAME"))
+		})
+
+		It("Resolves a type via NVML when no sysfs catalog lists it", func() {
+			// Every function on the host is consumed: all catalogs reduced.
+			createFakeDevice(vfioVfAddress1, fakeDeviceOptions{
+				vendor:         "0x10de",
+				driver:         "nvidia",
+				physfn:         vfioPfAddress,
+				iommuGroup:     "71",
+				numaNode:       "0",
+				currentType:    "1428",
+				creatableTypes: "ID    : vGPU Name\n",
+			})
+			resolvedPFs := []string{}
+			resolveVgpuTypeNamesViaNVML = func(pfAddress string) (map[string]string, error) {
+				resolvedPFs = append(resolvedPFs, pfAddress)
+				return map[string]string{"1428": vfioVgpuResourceName1}, nil
+			}
+
+			createVfioVGpuMap()
+
+			Expect(vfioVGpuMap).To(HaveLen(1))
+			Expect(vfioVGpuMap[vfioVgpuResourceName1]).To(HaveLen(1))
+			Expect(vfioVGpuMap[vfioVgpuResourceName1][0].addr).To(Equal(vfioVfAddress1))
+			Expect(resolvedPFs).To(Equal([]string{vfioPfAddress}))
+		})
+
+		It("Skips the VF when NVML resolution fails too", func() {
+			createFakeDevice(vfioVfAddress1, fakeDeviceOptions{
+				vendor:         "0x10de",
+				driver:         "nvidia",
+				physfn:         vfioPfAddress,
+				iommuGroup:     "71",
+				numaNode:       "0",
+				currentType:    "1428",
+				creatableTypes: "ID    : vGPU Name\n",
+			})
+			resolveVgpuTypeNamesViaNVML = func(pfAddress string) (map[string]string, error) {
+				return nil, errors.New("nvml unavailable")
+			}
+
+			createVfioVGpuMap()
+
+			Expect(vfioVGpuMap).To(BeEmpty())
+			Expect(bdfToIommuMap).ToNot(HaveKey(vfioVfAddress1))
+		})
+
+		It("Skips a reduced-catalog VF when NVML is unavailable, never borrowing another card's catalog", func() {
+			// Target card is fully consumed: its creatable list is reduced to
+			// the header.
+			createFakeDevice(vfioVfAddress1, fakeDeviceOptions{
+				vendor:         "0x10de",
+				driver:         "nvidia",
+				physfn:         vfioPfAddress,
+				iommuGroup:     "71",
+				numaNode:       "0",
+				currentType:    "1428",
+				creatableTypes: "ID    : vGPU Name\n",
+			})
+			// Another card maps the same numeric id to a DIFFERENT profile.
+			// With NVML unavailable, the target VF must be skipped rather than
+			// advertised under this other card's (card-local) mapping.
+			createFakeDevice(vfioVfAddress5, fakeDeviceOptions{
+				vendor:         "0x10de",
+				driver:         "nvidia",
+				physfn:         vfioPfAddress2,
+				iommuGroup:     "81",
+				numaNode:       "0",
+				currentType:    "0",
+				creatableTypes: "1428 : NVIDIA OTHER-NAME\n",
+			})
+			resolveVgpuTypeNamesViaNVML = func(pfAddress string) (map[string]string, error) {
+				return nil, errors.New("nvml unavailable")
+			}
+
+			createVfioVGpuMap()
+
+			Expect(vfioVGpuMap).To(BeEmpty())
+			Expect(bdfToIommuMap).ToNot(HaveKey(vfioVfAddress1))
 		})
 
 		It("Resolves a type name from a sibling unconfigured VF", func() {
