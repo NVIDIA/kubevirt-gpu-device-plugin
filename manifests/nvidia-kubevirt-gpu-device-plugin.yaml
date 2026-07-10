@@ -1,3 +1,9 @@
+# This manifest mounts only /dev/vfio and runs unprivileged. When no function
+# of a card still lists a configured vGPU type id in its creatable_vgpu_types
+# catalog (typically a fully consumed card), the plugin resolves the type name
+# through NVML instead, which needs the host driver library and the NVIDIA
+# device nodes - use nvidia-kubevirt-gpu-device-plugin-nvml.yaml (see the
+# README section "NVML fallback (fully consumed nodes)") on such nodes.
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:

@@ -40,9 +40,7 @@ import (
 // This is the last-resort resolution source: unlike creatable_vgpu_types,
 // the supported list does not shrink as capacity is allocated, so it keeps
 // working on a fully consumed card where every sysfs catalog is reduced to
-// the header. Requires libnvidia-ml.so.1 to be loadable in the container
-// (e.g. the host driver library directory mounted and present in the
-// dynamic linker search path).
+// the header. Requires libnvidia-ml.so.1 to be loadable in the container.
 var resolveVgpuTypeNamesViaNVML = func(pfAddress string) (map[string]string, error) {
 	return supportedVgpuTypeNames(nvml.New(), pfAddress)
 }
