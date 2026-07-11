@@ -34,11 +34,15 @@
 package device_plugin
 
 import (
+	"errors"
+	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 )
 
 const (
@@ -75,13 +79,99 @@ var whitespaceRegexp = regexp.MustCompile(`\s+`)
 // through the vendor-specific VFIO framework
 var vfioVGpuMap map[string][]NvidiaGpuDevice
 
+// mapsMu guards the shared discovery maps consumed by GenericDevicePlugin
+// (iommuMap, bdfToIommuMap, vfioVGpuMap).
+var mapsMu sync.RWMutex
+
+// vfioIommuBDFs records the (PCI address -> IOMMU group) entries that the
+// vendor-specific VFIO vGPU discovery last installed into iommuMap and
+// bdfToIommuMap. Rediscovery uses it to remove its own previous contribution
+// without disturbing entries owned by the GPU-passthrough discovery
+// (createIommuDeviceMap), which shares those two maps.
+var vfioIommuBDFs = map[string]string{}
+
+// resolvedVfioVF is a single vendor-specific VFIO vGPU Virtual Function whose
+// configured profile name has already been resolved. It is the pure output of
+// discovery, decoupled from the shared maps so the same discovery can feed both
+// the one-shot startup path and the periodic rediscovery diff.
+type resolvedVfioVF struct {
+	profileName string
+	device      NvidiaGpuDevice
+	iommuGroup  string
+}
+
 var readVfioVgpuFile = readVfioVgpuFileFunc
 var isPhysicalFunction = isPhysicalFunctionFunc
 
-// createVfioVGpuMap discovers NVIDIA vGPUs exposed through the vendor-specific
-// VFIO framework: SR-IOV VFs that stay bound to the "nvidia" driver and expose
-// their vGPU state under /sys/bus/pci/devices/<address>/nvidia/. mdev-backed
-// vGPUs are discovered by createVgpuIDMap instead.
+// discoverVfioVGpus is the discovery entry point, overridable in tests. It
+// performs a full sysfs (and, as a fallback, NVML) scan and returns the
+// resolved VFs without touching any shared state. A non-nil error means the
+// result may be missing VFs that are still configured.
+var discoverVfioVGpus = discoverVfioVGpusFunc
+
+// createVfioVGpuMap performs the one-shot startup discovery of vendor-specific
+// VFIO vGPU VFs and publishes the result into the shared maps consumed by
+// GenericDevicePlugin.
+func createVfioVGpuMap() {
+	resolved, err := discoverVfioVGpus()
+	if err != nil {
+		log.Printf("Error: %v", err)
+	}
+	mapsMu.Lock()
+	defer mapsMu.Unlock()
+	publishVfioVGpusLocked(resolved)
+}
+
+// publishVfioVGpusLocked rebuilds vfioVGpuMap from the freshly resolved VFs and
+// replaces this discovery's contribution to the shared iommuMap and
+// bdfToIommuMap, leaving GPU-passthrough entries untouched. Callers must hold
+// mapsMu for writing.
+func publishVfioVGpusLocked(resolved []resolvedVfioVF) {
+	if iommuMap == nil {
+		iommuMap = make(map[string][]NvidiaGpuDevice)
+	}
+	if bdfToIommuMap == nil {
+		bdfToIommuMap = make(map[string]string)
+	}
+
+	// Remove the VF entries this discovery installed on the previous run so a
+	// VF that has since disappeared or moved profiles no longer lingers in the
+	// shared maps. Only addresses this discovery owns are touched.
+	for bdf, group := range vfioIommuBDFs {
+		delete(bdfToIommuMap, bdf)
+		devices, ok := iommuMap[group]
+		if !ok {
+			continue
+		}
+		filtered := devices[:0:0]
+		for _, dev := range devices {
+			if dev.addr != bdf {
+				filtered = append(filtered, dev)
+			}
+		}
+		if len(filtered) == 0 {
+			delete(iommuMap, group)
+		} else {
+			iommuMap[group] = filtered
+		}
+	}
+
+	vfioVGpuMap = make(map[string][]NvidiaGpuDevice)
+	installed := make(map[string]string, len(resolved))
+	for _, vf := range resolved {
+		vfioVGpuMap[vf.profileName] = append(vfioVGpuMap[vf.profileName], vf.device)
+		iommuMap[vf.iommuGroup] = append(iommuMap[vf.iommuGroup], vf.device)
+		bdfToIommuMap[vf.device.addr] = vf.iommuGroup
+		installed[vf.device.addr] = vf.iommuGroup
+	}
+	vfioIommuBDFs = installed
+}
+
+// discoverVfioVGpusFunc discovers NVIDIA vGPUs exposed through the
+// vendor-specific VFIO framework and returns them with their profile name
+// resolved: SR-IOV VFs that stay bound to the "nvidia" driver and expose their
+// vGPU state under /sys/bus/pci/devices/<address>/nvidia/. mdev-backed vGPUs
+// are discovered by createVgpuIDMap instead.
 //
 // A VF is a configured vGPU when current_vgpu_type is non-zero. The profile
 // name comes from creatable_vgpu_types, which shrinks on configured functions,
@@ -91,17 +181,13 @@ var isPhysicalFunction = isPhysicalFunctionFunc
 // card. When no function of the card lists the type any more, the card's NVML
 // supported-type list is consulted; if that fails too, the VF is skipped.
 //
-// Discovered VFs are added to the shared iommuMap and bdfToIommuMap, so
-// GenericDevicePlugin allocates and health-checks them like GPU passthrough.
-func createVfioVGpuMap() {
-	vfioVGpuMap = make(map[string][]NvidiaGpuDevice)
-	if iommuMap == nil {
-		iommuMap = make(map[string][]NvidiaGpuDevice)
-	}
-	if bdfToIommuMap == nil {
-		bdfToIommuMap = make(map[string]string)
-	}
-
+// It reads only sysfs (and NVML as a fallback) and does not mutate any shared
+// state, so it is safe to call repeatedly from the rediscovery loop. The
+// returned VFs are published into the shared iommuMap and bdfToIommuMap by
+// publishVfioVGpusLocked, so Allocate and the health check for these devices
+// reuse the exact same PCI/IOMMU-group contract as classic GPU passthrough -
+// no vendor-VFIO-specific Allocate logic is required.
+func discoverVfioVGpusFunc() ([]resolvedVfioVF, error) {
 	type vfioVGpuVF struct {
 		device     NvidiaGpuDevice
 		typeID     string
@@ -110,6 +196,20 @@ func createVfioVGpuMap() {
 	}
 	var vfs []vfioVGpuVF
 	vgpuTypeNamesByPF := make(map[string]map[string]string)
+
+	// A missing file or link means the function is not, or no longer, a vGPU
+	// VF. Any other read error could hide a configured VF, so it makes the
+	// scan incomplete.
+	var failures []string
+	readFailed := func(device string, what string, err error) bool {
+		if err == nil {
+			return false
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			failures = append(failures, fmt.Sprintf("%s of %s: %v", what, device, err))
+		}
+		return true
+	}
 
 	walkErr := filepath.Walk(basePath, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
@@ -120,25 +220,31 @@ func createVfioVGpuMap() {
 			return nil
 		}
 		vendorID, err := readHexIDFromFile(basePath, info.Name(), "vendor")
-		if err != nil || vendorID != nvidiaVendorID {
+		if readFailed(info.Name(), "vendor", err) || vendorID != nvidiaVendorID {
 			return nil
 		}
 		driver, err := readLink(basePath, info.Name(), "driver")
-		if err != nil || driver != nvidiaDriverName {
+		if readFailed(info.Name(), "driver", err) || driver != nvidiaDriverName {
 			return nil
 		}
 		// A GPU the host driver uses directly has no vendor-specific VFIO
 		// directory; checking it first keeps such a GPU from logging a
 		// missing physfn on every scan.
-		if _, err := os.Stat(filepath.Join(basePath, info.Name(), vfioVGpuSysfsDir)); err != nil {
+		if _, err := os.Stat(filepath.Join(basePath, info.Name(), vfioVGpuSysfsDir)); readFailed(info.Name(), vfioVGpuSysfsDir, err) {
 			return nil
 		}
 
 		isPF := isPhysicalFunction(basePath, info.Name())
+		if !isPF {
+			// isPhysicalFunction cannot tell a missing sriov_totalvfs from a
+			// failed stat; a PF misread as a VF would drop its catalog.
+			_, err := os.Stat(filepath.Join(basePath, info.Name(), sriovTotalVfsFile))
+			readFailed(info.Name(), sriovTotalVfsFile, err)
+		}
 		pfAddress := info.Name()
 		if !isPF {
 			physfn, err := readLink(basePath, info.Name(), physfnLink)
-			if err != nil {
+			if readFailed(info.Name(), physfnLink, err) {
 				log.Printf("Could not determine parent Physical Function for VF %s: %v", info.Name(), err)
 				return nil
 			}
@@ -147,7 +253,8 @@ func createVfioVGpuMap() {
 
 		// Merge this function's creatable vGPU types into its own card's
 		// catalog before deciding whether it is itself a configured VF.
-		if data, err := readVfioVgpuFile(basePath, info.Name(), creatableVgpuTypesFile); err == nil {
+		data, err := readVfioVgpuFile(basePath, info.Name(), creatableVgpuTypesFile)
+		if !readFailed(info.Name(), creatableVgpuTypesFile, err) {
 			if vgpuTypeNamesByPF[pfAddress] == nil {
 				vgpuTypeNamesByPF[pfAddress] = make(map[string]string)
 			}
@@ -158,8 +265,7 @@ func createVfioVGpuMap() {
 		}
 
 		typeID, err := readVfioVgpuFile(basePath, info.Name(), currentVgpuTypeFile)
-		if err != nil {
-			// Not a vGPU-capable function
+		if readFailed(info.Name(), currentVgpuTypeFile, err) {
 			return nil
 		}
 		if typeID == "" || typeID == unconfiguredVgpuType {
@@ -167,7 +273,7 @@ func createVfioVGpuMap() {
 			return nil
 		}
 		iommuGroup, err := readLink(basePath, info.Name(), "iommu_group")
-		if err != nil {
+		if readFailed(info.Name(), "iommu_group", err) {
 			log.Println("Could not get IOMMU Group for device ", info.Name())
 			return nil
 		}
@@ -185,11 +291,12 @@ func createVfioVGpuMap() {
 		return nil
 	})
 	if walkErr != nil {
-		log.Printf("Error discovering vendor-specific VFIO vGPU VFs: %v", walkErr)
+		failures = append(failures, fmt.Sprintf("walking %s: %v", basePath, walkErr))
 	}
 
 	// Cached per PF for the duration of the scan.
 	nvmlNamesByPF := make(map[string]map[string]string)
+	nvmlErrByPF := make(map[string]error)
 	nvmlSupportedNames := func(pfAddress string) map[string]string {
 		if names, done := nvmlNamesByPF[pfAddress]; done {
 			return names
@@ -198,11 +305,13 @@ func createVfioVGpuMap() {
 		if err != nil {
 			log.Printf("Could not resolve supported vGPU types of PF %s via NVML: %v", pfAddress, err)
 			names = map[string]string{}
+			nvmlErrByPF[pfAddress] = err
 		}
 		nvmlNamesByPF[pfAddress] = names
 		return names
 	}
 
+	resolved := make([]resolvedVfioVF, 0, len(vfs))
 	for _, vf := range vfs {
 		vGpuName, ok := vgpuTypeNamesByPF[vf.pfAddress][vf.typeID]
 		if !ok {
@@ -211,13 +320,22 @@ func createVfioVGpuMap() {
 				vGpuName = name
 			} else {
 				log.Printf("Error: could not resolve the name of vGPU type %s configured on VF %s (parent PF %s) from the card's own sysfs catalog or NVML, skipping device", vf.typeID, vf.device.addr, vf.pfAddress)
+				if err := nvmlErrByPF[vf.pfAddress]; err != nil {
+					failures = append(failures, fmt.Sprintf("NVML lookup for VF %s (parent PF %s): %v", vf.device.addr, vf.pfAddress, err))
+				}
 				continue
 			}
 		}
-		vfioVGpuMap[vGpuName] = append(vfioVGpuMap[vGpuName], vf.device)
-		iommuMap[vf.iommuGroup] = append(iommuMap[vf.iommuGroup], vf.device)
-		bdfToIommuMap[vf.device.addr] = vf.iommuGroup
+		resolved = append(resolved, resolvedVfioVF{
+			profileName: vGpuName,
+			device:      vf.device,
+			iommuGroup:  vf.iommuGroup,
+		})
 	}
+	if len(failures) > 0 {
+		return resolved, fmt.Errorf("incomplete vendor-specific VFIO vGPU scan: %s", strings.Join(failures, "; "))
+	}
+	return resolved, nil
 }
 
 // mergeCreatableVgpuTypes parses creatable_vgpu_types content and merges its

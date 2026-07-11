@@ -30,8 +30,11 @@ package device_plugin
 
 import (
 	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -188,6 +191,161 @@ var _ = Describe("Vendor-specific VFIO vGPU", func() {
 				driver: "nvidia",
 			})
 			Expect(isPhysicalFunctionFunc(basePath, vfioVfAddress1)).To(BeFalse())
+		})
+	})
+
+	Context("discoverVfioVGpusFunc() scan completeness Tests", func() {
+		createConfiguredVF := func() {
+			createFakeDevice(vfioPfAddress, fakeDeviceOptions{
+				vendor:         "0x10de",
+				driver:         "nvidia",
+				physicalFn:     true,
+				creatableTypes: "1428 : " + vfioVgpuTypeName1 + "\n",
+			})
+			createFakeDevice(vfioVfAddress1, fakeDeviceOptions{
+				vendor:         "0x10de",
+				driver:         "nvidia",
+				physfn:         vfioPfAddress,
+				iommuGroup:     "71",
+				numaNode:       "0",
+				currentType:    "1428",
+				creatableTypes: "1428 : " + vfioVgpuTypeName1 + "\n",
+			})
+		}
+
+		It("Reports a complete scan when every read succeeds or finds nothing", func() {
+			createConfiguredVF()
+
+			resolved, err := discoverVfioVGpusFunc()
+
+			Expect(err).ToNot(HaveOccurred())
+			Expect(resolved).To(HaveLen(1))
+		})
+
+		It("Reports an incomplete scan when the sysfs walk fails", func() {
+			basePath = filepath.Join(workDir, "missing")
+
+			_, err := discoverVfioVGpusFunc()
+
+			Expect(err).To(MatchError(ContainSubstring("walking")))
+		})
+
+		It("Reports an incomplete scan when NVML fails for a VF the catalog cannot resolve", func() {
+			createFakeDevice(vfioVfAddress1, fakeDeviceOptions{
+				vendor:         "0x10de",
+				driver:         "nvidia",
+				physfn:         vfioPfAddress,
+				iommuGroup:     "71",
+				currentType:    "1428",
+				creatableTypes: "ID    : vGPU Name\n",
+			})
+			resolveVgpuTypeNamesViaNVML = func(pfAddress string) (map[string]string, error) {
+				return nil, errors.New("nvml unavailable")
+			}
+
+			_, err := discoverVfioVGpusFunc()
+
+			Expect(err).To(MatchError(ContainSubstring("NVML lookup for VF " + vfioVfAddress1)))
+		})
+
+		It("Reports a complete scan when NVML works but does not know the type", func() {
+			createFakeDevice(vfioVfAddress1, fakeDeviceOptions{
+				vendor:         "0x10de",
+				driver:         "nvidia",
+				physfn:         vfioPfAddress,
+				iommuGroup:     "71",
+				currentType:    "1428",
+				creatableTypes: "ID    : vGPU Name\n",
+			})
+
+			resolved, err := discoverVfioVGpusFunc()
+
+			Expect(err).ToNot(HaveOccurred())
+			Expect(resolved).To(BeEmpty())
+		})
+
+		DescribeTable("Classifies a failed read of a configured VF",
+			func(read string, fail func(error), readErr error, wantIncomplete bool) {
+				createConfiguredVF()
+				fail(readErr)
+
+				_, err := discoverVfioVGpusFunc()
+
+				if wantIncomplete {
+					Expect(err).To(MatchError(ContainSubstring(read + " of " + vfioVfAddress1)))
+				} else {
+					Expect(err).ToNot(HaveOccurred())
+				}
+			},
+			func() []TableEntry {
+				failLink := func(link string) func(error) {
+					return func(readErr error) {
+						readLink = func(base, device, name string) (string, error) {
+							if device == vfioVfAddress1 && name == link {
+								return "", readErr
+							}
+							return readLinkFunc(base, device, name)
+						}
+					}
+				}
+				failFile := func(file string) func(error) {
+					return func(readErr error) {
+						readVfioVgpuFile = func(base, device, name string) (string, error) {
+							if device == vfioVfAddress1 && name == file {
+								return "", readErr
+							}
+							return readVfioVgpuFileFunc(base, device, name)
+						}
+					}
+				}
+				failVendor := func(readErr error) {
+					readHexIDFromFile = func(base, device, property string) (string, error) {
+						if device == vfioVfAddress1 && property == "vendor" {
+							return "", readErr
+						}
+						return readHexIDFromFileFunc(base, device, property)
+					}
+				}
+				reads := []struct {
+					name string
+					fail func(error)
+				}{
+					{"vendor", failVendor},
+					{"driver", failLink("driver")},
+					{physfnLink, failLink(physfnLink)},
+					{"iommu_group", failLink("iommu_group")},
+					{creatableVgpuTypesFile, failFile(creatableVgpuTypesFile)},
+					{currentVgpuTypeFile, failFile(currentVgpuTypeFile)},
+				}
+				var entries []TableEntry
+				for _, r := range reads {
+					entries = append(entries,
+						Entry(r.name+" fails with an I/O error", r.name, r.fail, fmt.Errorf("read: %w", syscall.EIO), true),
+						Entry(r.name+" does not exist", r.name, r.fail, fmt.Errorf("read: %w", fs.ErrNotExist), false))
+				}
+				return entries
+			}(),
+		)
+
+		It("Reports an incomplete scan when the vendor directory cannot be checked", func() {
+			createConfiguredVF()
+			// A self-referencing symlink makes stat fail with ELOOP.
+			dir := filepath.Join(linkDir, vfioVfAddress1, "nvidia")
+			Expect(os.RemoveAll(dir)).To(Succeed())
+			Expect(os.Symlink("nvidia", dir)).To(Succeed())
+
+			_, err := discoverVfioVGpusFunc()
+
+			Expect(err).To(MatchError(ContainSubstring("nvidia of " + vfioVfAddress1)))
+		})
+
+		It("Reports an incomplete scan when sriov_totalvfs cannot be checked", func() {
+			createConfiguredVF()
+			Expect(os.Symlink(sriovTotalVfsFile, filepath.Join(linkDir, vfioVfAddress1, sriovTotalVfsFile))).To(Succeed())
+
+			_, err := discoverVfioVGpusFunc()
+
+			Expect(err).To(MatchError(ContainSubstring(sriovTotalVfsFile + " of " + vfioVfAddress1)))
 		})
 	})
 
