@@ -277,6 +277,7 @@ var _ = Describe("Generic Device", func() {
 		// not map the sibling into another `gpus:` slot (which would displace a
 		// real second GPU). The audio is reachable via its own resource.
 		gpuAddr, audioAddr, grp := "g0", "g1", "9"
+		dpi.devs = append(dpi.devs, &pluginapi.Device{ID: gpuAddr, Health: pluginapi.Healthy})
 		returnIommuMap = func() map[string][]NvidiaGpuDevice {
 			return map[string][]NvidiaGpuDevice{grp: {{addr: gpuAddr}, {addr: audioAddr}}}
 		}
@@ -347,6 +348,22 @@ var _ = Describe("Generic Device", func() {
 		Expect(responses).To(BeNil())
 	})
 
+	It("Should refuse a device that a refresh removed from the served set", func() {
+		allocate := func(bdf string) error {
+			requests := pluginapi.AllocateRequest{}
+			requests.ContainerRequests = append(requests.ContainerRequests,
+				&pluginapi.ContainerAllocateRequest{DevicesIds: []string{bdf}})
+			_, err := dpi.Allocate(context.Background(), &requests)
+			return err
+		}
+
+		dpi.applyDevices([]*pluginapi.Device{{ID: pciAddress1, Health: pluginapi.Healthy}})
+		Expect(allocate(pciAddress1)).To(Succeed())
+
+		dpi.applyDevices([]*pluginapi.Device{{ID: pciAddress2, Health: pluginapi.Healthy}})
+		Expect(allocate(pciAddress1)).To(MatchError(ContainSubstring("not served")))
+	})
+
 	It("Should not allocate a device if request contains unknown BDF", func() {
 		devs := []string{pciAddress4}
 		containerRequests := pluginapi.ContainerAllocateRequest{DevicesIds: devs}
@@ -359,7 +376,7 @@ var _ = Describe("Generic Device", func() {
 	})
 
 	It("Should monitor health of device node", func() {
-		go dpi.healthCheck()
+		go dpi.healthCheck(dpi.done)
 		Expect(dpi.devs[0].Health).To(Equal(pluginapi.Healthy))
 
 		time.Sleep(1 * time.Second)
