@@ -372,6 +372,84 @@ var _ = Describe("Generic Device", func() {
 		fileObj.Close()
 	})
 
+	It("Should mark a device healthy again when its VFIO group node is recreated", func() {
+		pluginsDir := path.Join(workDir, "device-plugins")
+		Expect(os.Mkdir(pluginsDir, 0755)).To(Succeed())
+		dpi.socketPath = path.Join(pluginsDir, "kubevirt-foo.sock")
+		healthCheckDone := make(chan error, 1)
+		go func() { healthCheckDone <- dpi.healthCheck() }()
+		Consistently(healthCheckDone, time.Second).ShouldNot(Receive())
+
+		By("Removing the group node, as unbinding the device from vfio-pci does")
+		Expect(os.Remove(devicePath)).To(Succeed())
+		var id string
+		Eventually(dpi.unhealthy, 5*time.Second).Should(Receive(&id))
+		Expect(id).To(Equal(pciAddress2))
+		Consistently(dpi.unhealthy, 500*time.Millisecond).ShouldNot(Receive())
+
+		By("Recreating the group node, as binding the device to vfio-pci again does")
+		fileObj, err := os.Create(devicePath)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(fileObj.Close()).To(Succeed())
+		Eventually(dpi.healthy, 5*time.Second).Should(Receive(&id))
+		Expect(id).To(Equal(pciAddress2))
+		Consistently(dpi.healthy, 500*time.Millisecond).ShouldNot(Receive())
+	})
+
+	It("Should ignore other entries of the VFIO directory", func() {
+		pluginsDir := path.Join(workDir, "device-plugins")
+		Expect(os.Mkdir(pluginsDir, 0755)).To(Succeed())
+		dpi.socketPath = path.Join(pluginsDir, "kubevirt-foo.sock")
+		otherGroup := path.Join(workDir, iommuGroup3)
+		container := path.Join(workDir, "vfio")
+		for _, node := range []string{otherGroup, container} {
+			fileObj, err := os.Create(node)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(fileObj.Close()).To(Succeed())
+		}
+		healthCheckDone := make(chan error, 1)
+		go func() { healthCheckDone <- dpi.healthCheck() }()
+		Consistently(healthCheckDone, time.Second).ShouldNot(Receive())
+
+		By("Removing and recreating a group of another device and the container node")
+		for _, node := range []string{otherGroup, container} {
+			Expect(os.Remove(node)).To(Succeed())
+			fileObj, err := os.Create(node)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(fileObj.Close()).To(Succeed())
+		}
+		Consistently(dpi.unhealthy, time.Second).ShouldNot(Receive())
+		Consistently(dpi.healthy, 100*time.Millisecond).ShouldNot(Receive())
+
+		By("Removing the plugin's own group node, so the events above were read, not missed")
+		Expect(os.Remove(devicePath)).To(Succeed())
+		var id string
+		Eventually(dpi.unhealthy, 5*time.Second).Should(Receive(&id))
+		Expect(id).To(Equal(pciAddress2))
+	})
+
+	It("Should keep watching the kubelet socket when no device has an IOMMU group and the VFIO directory is absent", func() {
+		pluginsDir := path.Join(workDir, "device-plugins")
+		Expect(os.Mkdir(pluginsDir, 0755)).To(Succeed())
+		dpi = NewGenericDevicePlugin("foo", path.Join(workDir, "absent")+"/", []*pluginapi.Device{
+			{ID: pciAddress4, Health: pluginapi.Healthy},
+		})
+		dpi.stop = stop
+		dpi.socketPath = path.Join(pluginsDir, "kubevirt-foo.sock")
+		fileObj, err := os.Create(dpi.socketPath)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(fileObj.Close()).To(Succeed())
+		healthCheckDone := make(chan error, 1)
+		go func() { healthCheckDone <- dpi.healthCheck() }()
+		Consistently(healthCheckDone, time.Second).ShouldNot(Receive())
+
+		By("Removing the socket, as a kubelet restart does")
+		Expect(os.Remove(dpi.socketPath)).To(Succeed())
+		var restartErr error
+		Eventually(healthCheckDone, 5*time.Second).Should(Receive(&restartErr))
+		Expect(restartErr).To(MatchError(ContainSubstring("grpc server instance not found")))
+	})
+
 	It("Should list devices and then react to changes in the health of the devices", func() {
 
 		fakeServer := &fakeDevicePluginListAndWatchServer{ServerStream: nil}
