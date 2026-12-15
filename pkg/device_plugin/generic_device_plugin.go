@@ -621,7 +621,6 @@ func (dpi *GenericDevicePlugin) healthCheck() error {
 	log.Printf("%s: invoked", method)
 	var pathDeviceMap = make(map[string][]string)
 	var path = dpi.devicePath
-	var watchedPaths = make(map[string]struct{})
 
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {
@@ -653,16 +652,18 @@ func (dpi *GenericDevicePlugin) healthCheck() error {
 		}
 		devicePath := filepath.Join(path, iommuID)
 		pathDeviceMap[devicePath] = append(pathDeviceMap[devicePath], dev.ID)
-		if _, already := watchedPaths[devicePath]; already {
-			continue
-		}
-		err = watcher.Add(devicePath)
+	}
+
+	// Watch the directory, not each group node: a watch on the node itself
+	// is dropped when the node is removed, so the Create of the node that
+	// rebinding the device to vfio-pci makes would never be seen.
+	if len(pathDeviceMap) > 0 {
+		err = watcher.Add(path)
 		if err != nil {
 			log.Printf("%s: Unable to add device path to fsnotify watcher: %v", method, err)
 			return err
 		}
-		log.Printf(" Adding Watcher to Path : %v", devicePath)
-		watchedPaths[devicePath] = struct{}{}
+		log.Printf(" Adding Watcher to Path : %v", path)
 	}
 
 	for {
